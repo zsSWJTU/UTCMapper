@@ -43,6 +43,7 @@ Very-fine-resolution imagery
 | `train.py` | Training entry point |
 | `trainer.py` | Training loop and data pipeline |
 | `test.py` | Tile-wise inference entry point |
+| `prediction_paths.py` | Shared prediction names and city directories for inference and PSD |
 | `cached_dataset.py` | Memmap-backed geospatial chip cache |
 | `generate_dataset_csv.py` | Build image/label CSV lists |
 | `generate_PSD_commands.py` | Parameterized PSD command generator |
@@ -158,6 +159,19 @@ The final model is saved as:
 /path/to/output_work_dir/final.pth
 ```
 
+### Training cache
+
+Each training run stores sampled chips in `<work_dir>/cache/`. PSD assigns a
+separate work directory to each cycle. Use distinct work directories for
+concurrent runs. Training ignores the old shared `dataset/cache/` directory.
+
+Before reuse, the loader checks the ordered image and label paths, image sizes
+and modification times, label file contents (SHA-256), sampling and label
+settings, and memmap sizes. Replacing a label in place triggers a rebuild even
+when its size and modification time stay the same. Checking labels requires
+reading each label file once at startup. The training log records the cache
+directory, input fingerprint and whether the cache was reused or rebuilt.
+
 ## Inference
 
 ```text
@@ -180,8 +194,11 @@ python test.py \
   --save_path /path/to/prediction_output
 ```
 
-Predictions are written as GeoTIFF files. If multiple city names are detected
-from filenames, outputs can be separated into city subfolders.
+By default, a single-city list produces files such as `shanghai_001_pred.tif`.
+If the list contains multiple cities, the same file is written under
+`shanghai/shanghai_001_pred.tif`. Inference and PSD use the same YAML options
+(`inference.output_suffix`, `inference.separate_by_city` and
+`inference.multi_word_cities`). Each input must have a unique output path.
 
 ## Progressive Self-Distillation Commands
 
@@ -205,7 +222,18 @@ generate_psd_commands(
 )
 ```
 
-This writes both `.txt` and `.bat` command files.
+This writes both `.txt` and `.bat` command files. Regenerate older scripts
+after updating. The new scripts stop on the first failed command, refresh
+intermediate training predictions even when files already exist, and pass
+the inference YAML to `generate_psd_csv.py`. Use a dedicated prediction root
+for each experiment to keep outputs separate.
+
+For manual CSV generation, pass the same `--config` used for inference.
+Without it, the CSV builder also accepts historical names such as `tile.tif`
+and `label_tile.tif`. It rejects ambiguous matches.
+
+Run the regression suite from the repository root with
+`python -m unittest discover -s tests -v`.
 
 ### CCG error-pixel selection
 

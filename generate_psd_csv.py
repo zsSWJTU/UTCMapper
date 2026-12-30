@@ -7,25 +7,49 @@ and the foreground encoded in the original annotation.
 
 import argparse
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import rasterio
+import yaml
+
+from prediction_paths import prediction_paths
 
 
 PSD_LABEL_MODES = ("pseudo_only", "union_original")
 
 
-def _prediction_path(root, image_path):
-    name = Path(image_path).name
-    candidates = (root / name, root / f"label_{name}")
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError(
-        f"No PSD prediction for {image_path}; tried: "
-        + ", ".join(str(path) for path in candidates)
-    )
+def _prediction_paths(root, images, config):
+    """Generated commands require the exact inference layout from their YAML."""
+    if config is not None:
+        with open(config, encoding="utf-8") as source:
+            settings = yaml.safe_load(source) or {}
+        options = SimpleNamespace(**(settings.get("inference") or {}))
+        paths = prediction_paths(root, images, options)
+        for path in paths:
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing configured PSD prediction: {path}")
+        return paths
+
+    # Standalone use also supports historical unsuffixed and label_ files.
+    paths = []
+    for image, expected in zip(images, prediction_paths(root, images)):
+        name = Path(image).name
+        candidates = {
+            folder / filename
+            for folder in (expected.parent, root)
+            for filename in (expected.name, name, f"label_{name}")
+        }
+        matches = [path for path in sorted(candidates) if path.is_file()]
+        if not matches:
+            raise FileNotFoundError(f"No PSD prediction for {image}. Expected {expected}")
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous predictions for {image}: {matches}. Pass --config.")
+        paths.append(matches[0])
+    if len(set(paths)) != len(paths):
+        raise ValueError("Multiple images matched the same PSD prediction.")
+    return paths
 
 
 def _check_frame(frame, name):
@@ -93,6 +117,7 @@ def build_psd_csv(
     original_list=None,
     original_positive_values=None,
     merged_label_folder=None,
+    config=None,
 ):
     label_mode = str(label_mode).lower()
     if label_mode not in PSD_LABEL_MODES:
@@ -103,10 +128,9 @@ def build_psd_csv(
     frame = pd.read_csv(input_list)
     _check_frame(frame, "Input")
     prediction_root = Path(prediction_folder)
-    pseudo_paths = [
-        _prediction_path(prediction_root, image_path)
-        for image_path in frame["image_fn"].astype(str)
-    ]
+    pseudo_paths = _prediction_paths(
+        prediction_root, frame["image_fn"].astype(str).tolist(), config
+    )
     for path in pseudo_paths:
         _validate_binary(path)
 
@@ -146,6 +170,7 @@ def build_psd_csv(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", help="Use the exact prediction layout from inference YAML.")
     parser.add_argument("--input_list", required=True)
     parser.add_argument("--prediction_folder", required=True)
     parser.add_argument("--output_list", required=True)

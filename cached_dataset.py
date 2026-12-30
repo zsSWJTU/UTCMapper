@@ -1,6 +1,7 @@
 # ==========================================================
 # Standard library
 # ==========================================================
+import hashlib
 import logging
 import math
 import os
@@ -64,16 +65,15 @@ class CachedGeospatialDataset(Dataset):
         image_cache_dtype="uint8",
         label_cache_dtype="uint8",
         verbose=True,
+        sampling_options=None,
     ):
         self.use_labels = label_fns is not None
 
         if self.use_labels:
-            self.fns = list(
-                zip(
-                    list(imagery_fns),
-                    list(label_fns)
-                )
-            )
+            images, labels = list(imagery_fns), list(label_fns)
+            if len(images) != len(labels):
+                raise ValueError("Image and label lists must have equal lengths.")
+            self.fns = list(zip(images, labels))
         else:
             self.fns = [
                 (img_fn, None)
@@ -124,34 +124,14 @@ class CachedGeospatialDataset(Dataset):
         # ======================================================
         # Check cache before building
         # ======================================================
-        cache_ready = self._cache_exists_and_compatible()
-
-        if self.rebuild_cache:
-
-            if self.verbose:
-                print(
-                    f"[CachedGeospatialDataset] rebuild_cache=True, "
-                    f"rebuilding cache at: {self.cache_dir}"
-                )
-
-            self._build_cache()
-
-        elif cache_ready:
-
-            if self.verbose:
-                print(
-                    f"[CachedGeospatialDataset] Found compatible cache: "
-                    f"{self.cache_dir}"
-                )
-
-        else:
-
-            if self.verbose:
-                print(
-                    f"[CachedGeospatialDataset] No compatible cache found. "
-                    f"Building cache at: {self.cache_dir}"
-                )
-
+        self.sampling_options = sampling_options
+        self.source_fingerprint = self._source_fingerprint()
+        self.cache_hit = not self.rebuild_cache and self._cache_exists_and_compatible(
+            self.source_fingerprint
+        )
+        if not self.cache_hit:
+            # Invalidate the previous metadata before truncating either memmap.
+            self.meta_path.unlink(missing_ok=True)
             self._build_cache()
 
         self._load_meta()
@@ -161,6 +141,7 @@ class CachedGeospatialDataset(Dataset):
                 f"[CachedGeospatialDataset] "
                 f"dataset_name={self.dataset_name} | "
                 f"cache_dir={self.cache_dir} | "
+                f"cache_hit={self.cache_hit} | "
                 f"num_samples={self.num_samples} | "
                 f"chip_size={self.chip_size}"
             )
@@ -180,90 +161,72 @@ class CachedGeospatialDataset(Dataset):
     # ==========================================================
     # Check whether cache exists and matches current settings
     # ==========================================================
-    def _cache_exists_and_compatible(self):
+    def _source_fingerprint(self):
+        """Include ordered CSV pairs and detect even same-name label rewrites."""
+        digest = hashlib.sha256()
+        for image, label in self.fns:
+            image = Path(image).resolve(strict=True)
+            stat = image.stat()
+            row = [str(image), stat.st_size, stat.st_mtime_ns]
+            if self.use_labels:
+                label = Path(label).resolve(strict=True)
+                content = hashlib.sha256()
+                with label.open("rb") as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        content.update(block)
+                row.extend([str(label), content.hexdigest()])
+            digest.update(json.dumps(row).encode("utf-8"))
+        return digest.hexdigest()
 
-        if not self.meta_path.exists():
+    def _cache_settings(self, source_fingerprint):
+        return {
+            "cache_version": 2,
+            "source_fingerprint": source_fingerprint,
+            "dataset_name": self.dataset_name,
+            "chip_size": self.chip_size,
+            "num_chips_per_tile": self.num_chips_per_tile,
+            "use_labels": self.use_labels,
+            "seed": self.seed,
+            "max_attempts_multiplier": self.max_attempts_multiplier,
+            "image_cache_dtype": self.image_cache_dtype,
+            "label_cache_dtype": self.label_cache_dtype,
+            "sampling_options": self.sampling_options,
+            "has_nodata_check": self.nodata_check is not None,
+        }
+
+    def _cache_exists_and_compatible(self, source_fingerprint=None):
+        # Arbitrary callbacks require explicit, JSON-compatible sampling settings.
+        if self.nodata_check is not None and self.sampling_options is None:
             return False
-
         try:
-            with open(
-                self.meta_path,
-                "r",
-                encoding="utf-8"
-            ) as f:
-                meta = json.load(f)
-
-        except Exception:
-            return False
-
-        required_keys = [
-            "num_samples",
-            "max_samples",
-            "chip_size",
-            "num_chips_per_tile",
-            "use_labels",
-            "image_cache_dtype",
-            "label_cache_dtype",
-            "image_cache_path",
-            "label_cache_path",
-            "image_shape",
-            "label_shape",
-            "seed",
-            "dataset_name"
-        ]
-
-        for key in required_keys:
-            if key not in meta:
+            with self.meta_path.open(encoding="utf-8") as stream:
+                meta = json.load(stream)
+            if not isinstance(meta, dict):
                 return False
-
-        if int(meta["num_samples"]) <= 0:
-            return False
-
-        if int(meta["chip_size"]) != self.chip_size:
-            return False
-
-        if int(meta["num_chips_per_tile"]) != self.num_chips_per_tile:
-            return False
-
-        if bool(meta["use_labels"]) != self.use_labels:
-            return False
-
-        if str(meta["image_cache_dtype"]) != self.image_cache_dtype:
-            return False
-
-        if str(meta["label_cache_dtype"]) != self.label_cache_dtype:
-            return False
-
-        if int(meta["seed"]) != self.seed:
-            return False
-
-        if str(meta["dataset_name"]) != self.dataset_name:
-            return False
-
-        image_cache_path = Path(
-            meta["image_cache_path"]
-        )
-
-        label_cache_path = Path(
-            meta["label_cache_path"]
-        )
-
-        # If meta paths are stale, fall back to the current cache directory.
-        if not image_cache_path.exists():
-            image_cache_path = self.image_cache_path
-
-        if not image_cache_path.exists():
-            return False
-
-        if self.use_labels:
-
-            if not label_cache_path.exists():
-                label_cache_path = self.label_cache_path
-
-            if not label_cache_path.exists():
+            settings = self._cache_settings(source_fingerprint or self._source_fingerprint())
+            if any(meta[key] != value for key, value in settings.items()):
                 return False
-
-        return True
+            capacity = len(self.fns) * self.num_chips_per_tile
+            if meta["max_samples"] != capacity or not 0 < meta["num_samples"] <= capacity:
+                return False
+            shape = [capacity, self.chip_size, self.chip_size]
+            if meta["image_shape"] != shape + [3]:
+                return False
+            if meta["label_shape"][:3] != shape or len(meta["label_shape"]) != 4:
+                return False
+            if meta["label_shape"][3] < 1:
+                return False
+            files = [("image", self.image_cache_path)]
+            if self.use_labels:
+                files.append(("label", self.label_cache_path))
+            for kind, path in files:
+                dtype = np.dtype(meta[f"{kind}_cache_dtype"])
+                size = math.prod(meta[f"{kind}_shape"]) * dtype.itemsize
+                if path.stat().st_size != size:
+                    return False
+            return True
+        except (OSError, KeyError, ValueError, TypeError):
+            return False
 
     # ==========================================================
     # Basic RGB reader
@@ -827,22 +790,13 @@ class CachedGeospatialDataset(Dataset):
             labels_mm.flush()
 
         meta = {
-            "dataset_name": self.dataset_name,
+            **self._cache_settings(self.source_fingerprint),
             "num_samples": int(sample_count),
             "max_samples": int(max_samples),
-            "chip_size": int(self.chip_size),
-            "num_chips_per_tile": int(self.num_chips_per_tile),
             "tile_chip_counts": [
                 int(x)
                 for x in tile_chip_counts
             ],
-            "use_labels": bool(self.use_labels),
-            "seed": int(self.seed),
-            "max_attempts_multiplier": int(self.max_attempts_multiplier),
-            "image_cache_dtype": self.image_cache_dtype,
-            "label_cache_dtype": self.label_cache_dtype,
-            "image_cache_path": str(self.image_cache_path),
-            "label_cache_path": str(self.label_cache_path),
             "image_shape": [
                 int(max_samples),
                 int(self.chip_size),
@@ -867,17 +821,10 @@ class CachedGeospatialDataset(Dataset):
             "skipped_errors": int(skipped_errors),
         }
 
-        with open(
-            self.meta_path,
-            "w",
-            encoding="utf-8"
-        ) as f:
-
-            json.dump(
-                meta,
-                f,
-                indent=2
-            )
+        temporary = self.meta_path.with_suffix(".json.tmp")
+        with temporary.open("w", encoding="utf-8") as stream:
+            json.dump(meta, stream, indent=2)
+        temporary.replace(self.meta_path)
 
         if self.verbose:
 
@@ -942,24 +889,6 @@ class CachedGeospatialDataset(Dataset):
 
         self.image_cache_dtype = self.meta["image_cache_dtype"]
         self.label_cache_dtype = self.meta["label_cache_dtype"]
-
-        image_cache_path = Path(
-            self.meta["image_cache_path"]
-        )
-
-        label_cache_path = Path(
-            self.meta["label_cache_path"]
-        )
-
-        # Support cache directories moved after creation.
-        if not image_cache_path.exists():
-            image_cache_path = self.cache_dir / f"images_{self.image_cache_dtype}.dat"
-
-        if not label_cache_path.exists():
-            label_cache_path = self.cache_dir / f"labels_{self.label_cache_dtype}.dat"
-
-        self.image_cache_path = image_cache_path
-        self.label_cache_path = label_cache_path
 
     # ==========================================================
     # Lazy open memmaps in each worker

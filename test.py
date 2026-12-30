@@ -21,6 +21,7 @@ Compatible with config-driven training scripts:
 import argparse
 import os
 import random
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -36,6 +37,7 @@ from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 
 import utils
+from prediction_paths import extract_city_from_image_fn, get_output_name, prediction_paths
 from networks.MESNet_UltraFast import MESNet
 
 
@@ -482,74 +484,6 @@ def load_model_weights(model, model_path, device):
 # 4. Inference
 # =============================================================================
 
-def get_output_name(image_fn, output_suffix="_pred"):
-    """
-    Build output filename.
-
-    Examples:
-        xxx.tif -> xxx_pred.tif
-    """
-    base = os.path.basename(image_fn)
-    stem, ext = os.path.splitext(base)
-
-    if ext == "":
-        ext = ".tif"
-
-    return f"{stem}{output_suffix}{ext}"
-
-def extract_city_from_image_fn(
-    image_fn,
-    multi_word_cities=None,
-):
-    """
-    Extract city name from image basename.
-
-    Expected basename format:
-        {city}_xxx.tif
-
-    Special cases:
-        taizhou and taizhou_zhejiang are different cities.
-
-    multi_word_cities:
-        Optional list of city names that contain underscores.
-        Longer names are checked first.
-    """
-
-    base = os.path.basename(
-        str(image_fn)
-    )
-
-    stem = os.path.splitext(
-        base
-    )[0]
-
-    if multi_word_cities is None:
-        multi_word_cities = [
-            "taizhou_zhejiang",
-            "taizhou_zj",
-            "taizhou_js",
-        ]
-
-    # --------------------------------------------------
-    # Check longer city names first.
-    # Otherwise taizhou_zhejiang_xxx.tif may be treated
-    # as taizhou.
-    # --------------------------------------------------
-    multi_word_cities = sorted(
-        multi_word_cities,
-        key=len,
-        reverse=True,
-    )
-
-    for city in multi_word_cities:
-        prefix = f"{city}_"
-
-        if stem.startswith(prefix):
-            return city
-
-    return stem.split("_")[0]
-
-
 def inference(args, model, test_save_path):
     os.makedirs(
         test_save_path,
@@ -623,13 +557,7 @@ def inference(args, model, test_save_path):
         True,
     )
 
-    output_suffix = get_nested_arg(
-        args,
-        "inference",
-        "output_suffix",
-        "_pred",
-    )
-
+    refresh = get_arg(args, "refresh_predictions", False)
     skip_existing = get_nested_arg(
         args,
         "inference",
@@ -642,27 +570,6 @@ def inference(args, model, test_save_path):
         "inference",
         "save_prob",
         False,
-    )
-
-    # -------------------------------------------------------------------------
-    # Save predictions into city-named subfolders when multiple cities exist
-    # -------------------------------------------------------------------------
-    separate_by_city = get_nested_arg(
-        args,
-        "inference",
-        "separate_by_city",
-        True,
-    )
-
-    multi_word_cities = get_nested_arg(
-        args,
-        "inference",
-        "multi_word_cities",
-        [
-            "taizhou_zhejiang",
-            "taizhou_zj",
-            "taizhou_js",
-        ],
     )
 
     image_band = get_arg(args, "image_band", 3)
@@ -695,40 +602,24 @@ def inference(args, model, test_save_path):
 
     image_fns = input_dataframe["image_fn"].values
 
-    # -------------------------------------------------------------------------
-    # Detect cities in this inference list
-    # -------------------------------------------------------------------------
-    image_cities = [
-        extract_city_from_image_fn(
-            image_fn,
-            multi_word_cities=multi_word_cities,
-        )
-        for image_fn in image_fns
-    ]
-
-    unique_cities = sorted(
-        set(image_cities)
+    output_paths = prediction_paths(
+        test_save_path, image_fns, getattr(args, "inference", None)
     )
 
-    use_city_subfolders = (
-            bool(separate_by_city)
-            and len(unique_cities) > 1
-    )
-
-    if use_city_subfolders:
-        print(
-            f"Detected {len(unique_cities)} cities. "
-            f"Predictions will be saved into city subfolders."
-        )
-        print(
-            "Cities:",
-            unique_cities,
-        )
-    else:
-        print(
-            f"Detected {len(unique_cities)} city. "
-            f"Predictions will be saved directly into save_path."
-        )
+    # Refresh must never overwrite an input or another tile's hard prediction.
+    inputs = {Path(fn).resolve() for fn in image_fns}
+    if "label_fn" in input_dataframe:
+        inputs.update(Path(fn).resolve() for fn in input_dataframe["label_fn"].dropna())
+    destinations = set()
+    for path in output_paths:
+        outputs = [path]
+        if save_prob:
+            outputs.append(path.with_name(path.stem + "_prob.tif"))
+        for output in outputs:
+            absolute = output.resolve()
+            if absolute in inputs or absolute in destinations:
+                raise ValueError(f"Prediction output path conflicts with another file: {output}")
+            destinations.add(absolute)
 
     print("\n========== Inference Config ==========")
     print(f"List dir        : {args.list_dir}")
@@ -744,8 +635,6 @@ def inference(args, model, test_save_path):
     print(f"Image means     : {image_means}")
     print(f"Image stds      : {image_stds}")
     print(f"Save prob       : {save_prob}")
-    print(f"Separate city   : {separate_by_city}")
-    print(f"City subfolders : {use_city_subfolders}")
 
     # -------------------------------------------------------------------------
     # Inference loop
@@ -757,37 +646,11 @@ def inference(args, model, test_save_path):
                 unit="image",
             )
     ):
-        city_name = image_cities[idx]
+        output_fn = output_paths[idx]
+        output_fn.parent.mkdir(parents=True, exist_ok=True)
+        prob_output_fn = output_fn.with_name(output_fn.stem + "_prob.tif")
 
-        if use_city_subfolders:
-            current_save_path = os.path.join(
-                test_save_path,
-                city_name,
-            )
-        else:
-            current_save_path = test_save_path
-
-        os.makedirs(
-            current_save_path,
-            exist_ok=True,
-        )
-
-        output_name = get_output_name(
-            image_fn,
-            output_suffix=output_suffix,
-        )
-
-        output_fn = os.path.join(
-            current_save_path,
-            output_name,
-        )
-
-        prob_output_fn = os.path.join(
-            current_save_path,
-            os.path.splitext(output_name)[0] + "_prob.tif",
-        )
-
-        if skip_existing and os.path.exists(output_fn):
+        if skip_existing and not refresh and output_fn.is_file():
             print(f"{output_fn} already exists, skipping...")
             continue
 
@@ -812,6 +675,8 @@ def inference(args, model, test_save_path):
             )
 
         except Exception as e:
+            if refresh:
+                raise RuntimeError(f"Failed to prepare image: {image_fn}") from e
             print(f"Failed to prepare image: {image_fn}")
             print(e)
             continue
@@ -1013,9 +878,16 @@ def main():
         help="Override GPU id in config.",
     )
 
+    parser.add_argument(
+        "--refresh_predictions",
+        action="store_true",
+        help="Regenerate all predictions and stop on unreadable inputs for PSD.",
+    )
+
     cli_args = parser.parse_args()
 
     args = load_config(cli_args.config)
+    args.refresh_predictions = cli_args.refresh_predictions
     normalize_runtime_config(args)
 
     # -------------------------------------------------------------------------

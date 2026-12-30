@@ -120,6 +120,7 @@ def generate_commands(
     )
 
     if cycle < total_cycles:
+        test_command += " --refresh_predictions"
         merged_label_folder = os.path.join(work_dir, "labels_union_original")
         original_args = ""
         if label_mode == "union_original":
@@ -134,7 +135,7 @@ def generate_commands(
                 f" --merged_label_folder {_quote(merged_label_folder)}"
             )
         csv_command = (
-            f"python generate_psd_csv.py "
+            f"python generate_psd_csv.py --config {_quote(config_path)} "
             f"--input_list {_quote(train_list_path)} "
             f"--prediction_folder {_quote(prediction_dir)} "
             f"--output_list {_quote(next_list_path)} "
@@ -205,13 +206,14 @@ def generate_psd_commands(
         command_list.extend(cmd for cmd in commands if cmd)
 
     with open(txt_file, "w", encoding="utf-8") as f:
+        f.write("set -e\n")
         f.write("\n".join(command_list))
         f.write("\n")
 
     with open(bat_file, "w", encoding="utf-8") as f:
         f.write("@echo off\n")
-        f.write("\n".join(command_list))
-        f.write("\n")
+        for command in command_list:
+            f.write(f"{command}\nif errorlevel 1 exit /b 1\n")
 
     print(f"Windows commands: {bat_file}")
     print(f"Linux commands: {txt_file}")

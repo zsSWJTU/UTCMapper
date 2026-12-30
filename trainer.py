@@ -838,13 +838,13 @@ def trainer_dataset(args, model, snapshot_path):
     image_fns = input_dataframe["image_fn"].values
     label_fns = input_dataframe["label_fn"].values
 
-    nodata_checker = partial(
-        nodata_check,
-        skip_nt=skip_nt,
-        ignore_ratio_threshold=ignore_ratio_threshold,
-        positive_values=positive_values,
-        ignore_value=ignore_value,
-    )
+    sampling_options = {
+        "skip_nt": skip_nt,
+        "ignore_ratio_threshold": ignore_ratio_threshold,
+        "positive_values": list(positive_values),
+        "ignore_value": ignore_value,
+    }
+    nodata_checker = partial(nodata_check, **sampling_options)
 
     db_train = CachedGeospatialDataset(
         imagery_fns=image_fns,
@@ -859,7 +859,8 @@ def trainer_dataset(args, model, snapshot_path):
         label_transform=label_transforms,
         nodata_check=nodata_checker,
 
-        cache_dir=None,
+        sampling_options=sampling_options,
+        cache_dir=Path(snapshot_path) / "cache",
         rebuild_cache=False,
         seed=seed,
 
@@ -867,11 +868,13 @@ def trainer_dataset(args, model, snapshot_path):
     )
 
 
+    logging.info(
+        "Training cache %s: %s (sources=%s)",
+        "reused" if db_train.cache_hit else "rebuilt",
+        db_train.cache_dir,
+        db_train.source_fingerprint,
+    )
     sampled_tile_count = len(db_train)
-
-
-
-
     logging.info("Sampled tiles: %d", sampled_tile_count)
     print(f"Sampled tiles: {sampled_tile_count}")
 

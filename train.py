@@ -165,6 +165,8 @@ def snapshot_experiment(args, cli_args, snapshot_path):
     copy_file("train.py", ".")
     copy_file("trainer.py", ".")
     copy_file("test.py", ".")
+    copy_file("prediction_paths.py", ".")
+    copy_file("cached_dataset.py", ".")
     copy_file("utils.py", ".")
 
     # networks
